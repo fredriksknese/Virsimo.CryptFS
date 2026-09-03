@@ -9,8 +9,9 @@ example filesystems that ship with gocryptfs, covering every format generation f
 all three content-encryption backends.
 
 - **`src/CryptFsNet`** — the library (`net10.0`, no external dependencies).
+- **`src/CryptFsNet/Storage`** — `IFileStore`, the seam that decides where the ciphertext lives.
 - **`src/CryptFsNet.Cli`** — the `cryptfs` command line tool.
-- **`tests/CryptFsNet.Tests`** — 90 tests: RFC test vectors, gocryptfs interoperability, round trips, CLI.
+- **`tests/CryptFsNet.Tests`** — 98 tests: RFC test vectors, gocryptfs interoperability, round trips, CLI, stores.
 - **`gocryptfs/`** — a checkout of upstream gocryptfs, used as the reference and as the source of test fixtures.
 
 ## What is ported
@@ -28,7 +29,8 @@ all three content-encryption backends.
 | Symlinks (encrypted targets) | ✅ |
 | Random-access read, write, truncate, sparse files | ✅ |
 | Password change, master key export and import | ✅ |
-| FUSE mounting | ❌ — no kernel filesystem; use `extract`/`import` |
+| Pluggable storage (`IFileStore`) — local, remote, or anything else | ✅ |
+| FUSE mounting | ❌ — no kernel filesystem; use `extract`/`import`, or a store plus a mount layer |
 | Reverse mode (`-reverse`) | ❌ — the `PathIv` derivation is ported, the frontend is not |
 | Extended attributes | ➖ — name encryption is ported, no xattr I/O |
 | FIDO2-protected master keys | ➖ — detected and reported; open such a filesystem with `--masterkey` |
@@ -36,8 +38,82 @@ all three content-encryption backends.
 
 Mounting is the one substantial gap. gocryptfs is a FUSE daemon; there is no portable managed
 equivalent, and a Windows implementation would need a third-party driver (WinFsp or Dokan). The
-library is structured so that a mount layer could sit on top of `CryptFs` and `CryptFileStream`
-without changing anything below them.
+library is structured so that a mount layer can sit on top of `CryptFs` and `CryptFileStream`
+without changing anything below them —
+[sshmount](https://github.com/fredriksknese/sshmount) is one such layer, on WinFsp.
+
+## Where the ciphertext lives
+
+A vault does not have to be a directory on the machine running the code. Every file access goes
+through `IFileStore`, an eight-method interface over "a tree of files somewhere":
+
+```csharp
+public interface IFileStore : IDisposable
+{
+    string Describe(string path = "");
+    StoreEntry? Stat(string path);
+    IEnumerable<StoreEntry> EnumerateEntries(string path);
+    void CreateDirectory(string path);
+    void DeleteFile(string path);
+    void DeleteDirectory(string path, bool recursive);
+    void Move(string fromPath, string toPath, bool overwrite);
+    void SetLastWriteTimeUtc(string path, DateTime value);
+    void CreateSymlink(string path, string target);
+    IStoreFile OpenFile(string path, StoreFileMode mode, bool writable);
+}
+```
+
+Paths are relative to the store's root, `/` separated, with `""` for the root itself — no drive
+letters and no `..`. `LocalFileStore` is the built-in implementation and the default, so
+`CryptFs.Open("D:\Vault", "password")` behaves exactly as it did before. Handing in a store
+instead puts the vault wherever that store points:
+
+```csharp
+using var store = new SftpFileStore(sftpClient, "/home/me/vault");
+using var fs = CryptFs.Open(store, new CryptFsOpenOptions { Password = "hunter2" });
+
+// Plaintext here; the server only ever sees ciphertext.
+Console.WriteLine(fs.ReadAllText("notes/todo.md"));
+```
+
+`CryptFs.ImportFrom` takes a store too, so one store's plaintext can be encrypted into another's
+vault — which is how a directory is converted in place on a machine that is not this one.
+
+An open file is `IStoreFile`, which addresses everything by absolute offset so the store keeps
+no seek state:
+
+```csharp
+public interface IStoreFile : IDisposable
+{
+    long Length { get; }
+    void SetLength(long value);
+    int Read(long offset, Span<byte> buffer);
+    void Write(long offset, ReadOnlySpan<byte> data);
+    void Flush();
+    void SetLastWriteTimeUtc(DateTime value);
+}
+```
+
+### Round trips
+
+A store that is a network is one where every call costs milliseconds, so the layers above it are
+written to make few of them:
+
+- A plaintext range maps to one contiguous run of ciphertext, so `CryptFileStream` reads or
+  writes a whole range in a single store call. A 64 KiB read is one call, not sixteen, and a
+  64 KiB write is two — one for the file header, one for the run. Both are pinned by tests.
+- `EnumerateEntries` returns names *with* their metadata, because a directory scan already knows
+  it. Listing a directory of 1,000 files is one call, not 1,001.
+- `IStoreFile.SetLastWriteTimeUtc` stamps a file through the handle already open on it. A copy
+  sets the modification time of every file it writes, and reopening each one by name to do it is
+  a syscall pair locally and a whole round trip remotely.
+- Directory IVs are cached per directory, so walking a deep path re-reads nothing.
+
+`LocalFileStore` is held to the same standard, because the local cost of a stray call is not
+nothing either: it reads `LinkTarget` only for entries that really are links, since asking for it
+opens the file — which costs a syscall per entry and fails outright on a file the caller holds
+open exclusively. Removing that one call from the stat path was worth 3.4x on a write of ten
+thousand files.
 
 ## Quick start
 
@@ -106,6 +182,7 @@ The lower layers are public too, so you can use them without the filesystem wrap
 | `internal/stupidgcm` | `Crypto/AesGcmCipher`, `Crypto/XChaCha20Poly1305Cipher` |
 | `internal/pathiv` | `PathIv` |
 | `internal/fusefrontend` | `Fs/CryptFs`, `Fs/CryptFileStream` |
+| (no equivalent) | `Storage/IFileStore`, `Storage/LocalFileStore` |
 | `gocryptfs-xray` | `cryptfs xray`, `cryptfs dumpmasterkey` |
 
 ### Cryptography that had to be written from scratch
@@ -127,7 +204,7 @@ The .NET base class library does not cover everything gocryptfs needs, so these 
 
 ```console
 $ dotnet test
-Passed!  - Failed: 0, Passed: 90, Skipped: 0, Total: 90
+Passed!  - Failed: 0, Passed: 98, Skipped: 0, Total: 98
 ```
 
 The interoperability tests read the seven example filesystems in

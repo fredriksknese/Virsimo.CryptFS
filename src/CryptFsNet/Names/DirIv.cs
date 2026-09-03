@@ -1,4 +1,5 @@
 using CryptFsNet.Crypto;
+using CryptFsNet.Storage;
 
 namespace CryptFsNet.Names;
 
@@ -20,22 +21,22 @@ public static class DirIv
     /// Reads gocryptfs.diriv from a directory. Returns an all-zero IV when the filesystem uses
     /// deterministic names, which is the mode that has no diriv files at all.
     /// </summary>
-    public static byte[] Read(string dirPath, bool deterministicNames)
+    public static byte[] Read(IFileStore store, string dirPath, bool deterministicNames)
     {
         if (deterministicNames) return new byte[Length];
 
-        string path = Path.Combine(dirPath, FileName);
+        string path = StorePath.Combine(dirPath, FileName);
         byte[] iv;
         try
         {
-            iv = File.ReadAllBytes(path);
+            iv = store.ReadAllBytes(path);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            throw new CryptFsFormatException($"could not read {path}: {e.Message}");
+            throw new CryptFsFormatException($"could not read {store.Describe(path)}: {e.Message}");
         }
-        if (iv.Length != Length) throw new CryptFsFormatException($"{path}: wanted {Length} bytes, got {iv.Length}");
-        if (iv.AsSpan().SequenceEqual(AllZero)) throw new CryptFsFormatException($"{path}: diriv is all-zero");
+        if (iv.Length != Length) throw new CryptFsFormatException($"{store.Describe(path)}: wanted {Length} bytes, got {iv.Length}");
+        if (iv.AsSpan().SequenceEqual(AllZero)) throw new CryptFsFormatException($"{store.Describe(path)}: diriv is all-zero");
         return iv;
     }
 
@@ -43,21 +44,19 @@ public static class DirIv
     /// Creates a new gocryptfs.diriv with a random IV. A no-op for deterministic names.
     /// The incomplete file is removed if the write fails.
     /// </summary>
-    public static void Write(string dirPath, bool deterministicNames)
+    public static void Write(IFileStore store, string dirPath, bool deterministicNames)
     {
         if (deterministicNames) return;
 
-        string path = Path.Combine(dirPath, FileName);
+        string path = StorePath.Combine(dirPath, FileName);
         byte[] iv = RandomBytes.Get(Length);
         try
         {
-            using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            fs.Write(iv);
-            fs.Flush(flushToDisk: true);
+            store.WriteAllBytes(path, iv, exclusive: true);
         }
         catch
         {
-            try { if (File.Exists(path)) File.Delete(path); } catch { /* best effort */ }
+            try { store.DeleteFile(path); } catch { /* best effort */ }
             throw;
         }
     }

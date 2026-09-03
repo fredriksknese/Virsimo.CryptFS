@@ -10,7 +10,7 @@
 
   <PropertyGroup Label="Package">
     <PackageId>Virsimo.CryptFS</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Authors>Fredrik Karlsson</Authors>
     <Company>Virsimo</Company>
     <Product>Virsimo.CryptFS</Product>

@@ -3,6 +3,7 @@ using System.Text;
 using CryptFsNet.Config;
 using CryptFsNet.Crypto;
 using CryptFsNet.Names;
+using CryptFsNet.Storage;
 
 namespace CryptFsNet.Fs;
 
@@ -20,12 +21,16 @@ public sealed class CryptFs : IDisposable
     private readonly NameTransform? _nameTransform;
     private readonly Dictionary<string, byte[]> _dirIvCache = new(StringComparer.Ordinal);
     private readonly byte[] _masterKey;
+    private readonly IFileStore _store;
+    private readonly bool _ownsStore;
     private bool _disposed;
 
-    private CryptFs(string cipherDir, ConfigFile? config, CryptoCore core, ContentEnc contentEnc,
+    private CryptFs(IFileStore store, bool ownsStore, ConfigFile? config, CryptoCore core, ContentEnc contentEnc,
         NameTransform? nameTransform, bool plaintextNames, bool deterministicNames, byte[] masterKey, bool readOnly)
     {
-        CipherDir = cipherDir;
+        _store = store;
+        _ownsStore = ownsStore;
+        CipherDir = store.Describe();
         Config = config;
         _core = core;
         ContentEnc = contentEnc;
@@ -36,8 +41,14 @@ public sealed class CryptFs : IDisposable
         IsReadOnly = readOnly;
     }
 
-    /// <summary>Absolute path of the encrypted directory.</summary>
+    /// <summary>
+    /// The encrypted directory, as its store names it: an absolute local path for an ordinary
+    /// directory, or whatever a remote store calls its root.
+    /// </summary>
     public string CipherDir { get; }
+
+    /// <summary>The storage the ciphertext lives on.</summary>
+    public IFileStore Store => _store;
 
     /// <summary>The parsed gocryptfs.conf, or null when opened with a master key and no config file.</summary>
     public ConfigFile? Config { get; }
@@ -75,14 +86,29 @@ public sealed class CryptFs : IDisposable
     public static CryptFs Open(string cipherDir, CryptFsOpenOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        cipherDir = Path.GetFullPath(cipherDir);
-        if (!Directory.Exists(cipherDir)) throw new CryptFsException($"{cipherDir} is not a directory");
+        if (!Directory.Exists(Path.GetFullPath(cipherDir)))
+            throw new CryptFsException($"{Path.GetFullPath(cipherDir)} is not a directory");
+        return Open(new LocalFileStore(cipherDir), options, ownsStore: true);
+    }
 
-        string configPath = options.ConfigPath ?? Path.Combine(cipherDir, ConfigFile.DefaultName);
-        ConfigFile? config = File.Exists(configPath) ? ConfigFile.Load(configPath) : null;
+    /// <summary>
+    /// Opens an existing encrypted directory held on an arbitrary store, which is how a vault
+    /// on a remote host is reached.
+    /// </summary>
+    /// <param name="store">The storage holding the ciphertext, rooted at the vault.</param>
+    /// <param name="options">How to unlock it.</param>
+    /// <param name="ownsStore">Dispose <paramref name="store"/> along with the filesystem.</param>
+    public static CryptFs Open(IFileStore store, CryptFsOpenOptions options, bool ownsStore = false)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(options);
+        if (!store.DirectoryExists("")) throw new CryptFsException($"{store.Describe()} is not a directory");
+
+        string configPath = options.ConfigPath ?? ConfigFile.DefaultName;
+        ConfigFile? config = store.FileExists(configPath) ? ConfigFile.Load(store, configPath) : null;
 
         if (config is null && options.MasterKey is null)
-            throw new CryptFsConfigException($"{configPath} not found. Pass a master key to open a filesystem without a config file.");
+            throw new CryptFsConfigException($"{store.Describe(configPath)} not found. Pass a master key to open a filesystem without a config file.");
 
         byte[] masterKey;
         bool plaintextNames, deterministicNames, hkdf, raw64, longNames;
@@ -132,7 +158,7 @@ public sealed class CryptFs : IDisposable
         NameTransform? nt = plaintextNames ? null
             : new NameTransform(core.EmeCipher, longNames, longNameMax, raw64, deterministicNames);
 
-        return new CryptFs(cipherDir, config, core, contentEnc, nt, plaintextNames, deterministicNames, masterKey, options.ReadOnly);
+        return new CryptFs(store, ownsStore, config, core, contentEnc, nt, plaintextNames, deterministicNames, masterKey, options.ReadOnly);
     }
 
     /// <summary>
@@ -142,13 +168,24 @@ public sealed class CryptFs : IDisposable
     public static CryptFs Create(string cipherDir, CryptFsInitOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        cipherDir = Path.GetFullPath(cipherDir);
-        Directory.CreateDirectory(cipherDir);
+        Directory.CreateDirectory(Path.GetFullPath(cipherDir));
+        return Create(new LocalFileStore(cipherDir), options, ownsStore: true);
+    }
 
-        string configPath = Path.Combine(cipherDir, ConfigFile.DefaultName);
-        if (File.Exists(configPath)) throw new CryptFsException($"{configPath} already exists");
-        if (!options.AllowNonEmpty && Directory.EnumerateFileSystemEntries(cipherDir).Any())
-            throw new CryptFsException($"{cipherDir} is not empty. Set AllowNonEmpty to initialise anyway.");
+    /// <summary>
+    /// Initialises a new encrypted directory on an arbitrary store. The store's root must
+    /// already exist.
+    /// </summary>
+    public static CryptFs Create(IFileStore store, CryptFsInitOptions options, bool ownsStore = false)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(options);
+        store.CreateDirectory("");
+
+        string configPath = ConfigFile.DefaultName;
+        if (store.FileExists(configPath)) throw new CryptFsException($"{store.Describe(configPath)} already exists");
+        if (!options.AllowNonEmpty && store.EnumerateEntries("").Any())
+            throw new CryptFsException($"{store.Describe()} is not empty. Set AllowNonEmpty to initialise anyway.");
 
         byte[] password = options.GetPasswordBytes();
         if (password.Length == 0) throw new CryptFsPasswordException("password is empty");
@@ -156,6 +193,7 @@ public sealed class CryptFs : IDisposable
         (ConfigFile config, byte[] masterKey) = ConfigFile.Create(new ConfigFile.CreateArgs
         {
             FileName = configPath,
+            Store = store,
             Password = password,
             PlaintextNames = options.PlaintextNames,
             DeterministicNames = options.DeterministicNames,
@@ -169,10 +207,10 @@ public sealed class CryptFs : IDisposable
         // The root directory needs its IV file, unless names are plaintext or deterministic.
         if (!options.PlaintextNames && !options.DeterministicNames)
         {
-            DirIv.Write(cipherDir, deterministicNames: false);
+            DirIv.Write(store, "", deterministicNames: false);
         }
 
-        return Open(cipherDir, new CryptFsOpenOptions { MasterKey = masterKey, ConfigPath = configPath });
+        return Open(store, new CryptFsOpenOptions { MasterKey = masterKey, ConfigPath = configPath }, ownsStore);
     }
 
     private static byte[] ValidateMasterKey(byte[] key)
@@ -198,23 +236,14 @@ public sealed class CryptFs : IDisposable
     // ---- path translation --------------------------------------------------
 
     /// <summary>Splits a plaintext path into components, rejecting "." and "..".</summary>
-    private static string[] SplitPath(string plainPath)
-    {
-        if (string.IsNullOrEmpty(plainPath)) return [];
-        string[] parts = plainPath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
-        foreach (string p in parts)
-        {
-            if (p is "." or "..") throw new CryptFsException($"path component \"{p}\" is not allowed");
-        }
-        return parts;
-    }
+    private static string[] SplitPath(string plainPath) => StorePath.Split(plainPath);
 
-    /// <summary>The directory IV of an encrypted directory, cached per absolute path.</summary>
-    private byte[] GetDirIv(string cipherDirFullPath)
+    /// <summary>The directory IV of an encrypted directory, cached per store path.</summary>
+    private byte[] GetDirIv(string cipherDirPath)
     {
-        if (_dirIvCache.TryGetValue(cipherDirFullPath, out byte[]? cached)) return cached;
-        byte[] iv = DirIv.Read(cipherDirFullPath, DeterministicNames);
-        _dirIvCache[cipherDirFullPath] = iv;
+        if (_dirIvCache.TryGetValue(cipherDirPath, out byte[]? cached)) return cached;
+        byte[] iv = DirIv.Read(_store, cipherDirPath, DeterministicNames);
+        _dirIvCache[cipherDirPath] = iv;
         return iv;
     }
 
@@ -225,26 +254,19 @@ public sealed class CryptFs : IDisposable
     public string EncryptPath(string plainPath)
     {
         string[] parts = SplitPath(plainPath);
-        if (PlaintextNames) return string.Join(Path.DirectorySeparatorChar, parts);
+        if (PlaintextNames) return string.Join('/', parts);
 
         string rel = string.Empty;
-        string parentFull = CipherDir;
         foreach (string part in parts)
         {
-            byte[] iv = GetDirIv(parentFull);
-            string cName = _nameTransform!.EncryptAndHashName(part, iv);
-            rel = rel.Length == 0 ? cName : Path.Combine(rel, cName);
-            parentFull = Path.Combine(CipherDir, rel);
+            byte[] iv = GetDirIv(rel);
+            rel = StorePath.Combine(rel, _nameTransform!.EncryptAndHashName(part, iv));
         }
         return rel;
     }
 
-    /// <summary>The absolute on-disk path of a plaintext path.</summary>
-    public string CipherPath(string plainPath)
-    {
-        string rel = EncryptPath(plainPath);
-        return rel.Length == 0 ? CipherDir : Path.Combine(CipherDir, rel);
-    }
+    /// <summary>The store's own name for the ciphertext behind a plaintext path.</summary>
+    public string CipherPath(string plainPath) => _store.Describe(EncryptPath(plainPath));
 
     /// <summary>
     /// Translates a path relative to <see cref="CipherDir"/> back to its plaintext form by walking
@@ -285,7 +307,7 @@ public sealed class CryptFs : IDisposable
         if (parts.Length == 0) throw new CryptFsException("path refers to the filesystem root");
 
         string parentPlain = string.Join('/', parts[..^1]);
-        string parentCipherDir = CipherPath(parentPlain);
+        string parentCipherDir = EncryptPath(parentPlain);
         string childPlain = parts[^1];
 
         if (PlaintextNames) return (parentCipherDir, childPlain, null);
@@ -310,8 +332,8 @@ public sealed class CryptFs : IDisposable
     /// </summary>
     public IReadOnlyList<CryptFsEntry> ListDirectory(string plainDir, out IReadOnlyList<CryptFsBadEntry> badEntries)
     {
-        string cipherDir = CipherPath(plainDir);
-        if (!Directory.Exists(cipherDir)) throw new DirectoryNotFoundException($"{plainDir} does not exist");
+        string cipherDir = EncryptPath(plainDir);
+        if (!_store.DirectoryExists(cipherDir)) throw new DirectoryNotFoundException($"{plainDir} does not exist");
 
         bool isRoot = SplitPath(plainDir).Length == 0;
         byte[]? iv = PlaintextNames ? null : GetDirIv(cipherDir);
@@ -319,9 +341,9 @@ public sealed class CryptFs : IDisposable
         var result = new List<CryptFsEntry>();
         var bad = new List<CryptFsBadEntry>();
 
-        foreach (string fullPath in Directory.EnumerateFileSystemEntries(cipherDir))
+        foreach (StoreEntry storeEntry in _store.EnumerateEntries(cipherDir))
         {
-            string cName = Path.GetFileName(fullPath);
+            string cName = storeEntry.Name;
 
             if (!PlaintextNames && cName == DirIv.FileName) continue;
             if (isRoot && cName == ConfigFile.DefaultName) continue;
@@ -345,7 +367,7 @@ public sealed class CryptFs : IDisposable
                         string encryptedName;
                         try
                         {
-                            encryptedName = LongNames.Read(cipherDir, cName);
+                            encryptedName = LongNames.Read(_store, cipherDir, cName);
                         }
                         catch (CryptFsException e)
                         {
@@ -373,7 +395,7 @@ public sealed class CryptFs : IDisposable
                 }
             }
 
-            result.Add(DescribeEntry(fullPath, plainName, cName, isLongName));
+            result.Add(DescribeEntry(storeEntry, plainName, isLongName));
         }
 
         badEntries = bad;
@@ -381,15 +403,13 @@ public sealed class CryptFs : IDisposable
         return result;
     }
 
-    private CryptFsEntry DescribeEntry(string fullPath, string plainName, string cipherName, bool isLongName)
+    private CryptFsEntry DescribeEntry(StoreEntry entry, string plainName, bool isLongName)
     {
-        var info = new FileInfo(fullPath);
-        bool isDir = (info.Attributes & FileAttributes.Directory) != 0;
-        bool isLink = (info.Attributes & FileAttributes.ReparsePoint) != 0;
-
-        CryptFsEntryType type = isLink ? CryptFsEntryType.Symlink : isDir ? CryptFsEntryType.Directory : CryptFsEntryType.File;
-        long length = type == CryptFsEntryType.File ? (long)ContentEnc.CipherSizeToPlainSize((ulong)info.Length) : 0;
-        return new CryptFsEntry(plainName, cipherName, type, length, info.LastWriteTimeUtc, isLongName);
+        CryptFsEntryType type = entry.IsSymlink ? CryptFsEntryType.Symlink
+            : entry.IsDirectory ? CryptFsEntryType.Directory
+            : CryptFsEntryType.File;
+        long length = type == CryptFsEntryType.File ? (long)ContentEnc.CipherSizeToPlainSize((ulong)entry.Length) : 0;
+        return new CryptFsEntry(plainName, entry.Name, type, length, entry.LastWriteTimeUtc, isLongName);
     }
 
     /// <summary>Enumerates every file, directory and symlink under a plaintext path, depth first.</summary>
@@ -411,14 +431,14 @@ public sealed class CryptFs : IDisposable
     /// <summary>True if a plaintext path names an existing file.</summary>
     public bool FileExists(string plainPath)
     {
-        try { return File.Exists(CipherPath(plainPath)); }
+        try { return _store.FileExists(EncryptPath(plainPath)); }
         catch (CryptFsException) { return false; }
     }
 
     /// <summary>True if a plaintext path names an existing directory.</summary>
     public bool DirectoryExists(string plainPath)
     {
-        try { return Directory.Exists(CipherPath(plainPath)); }
+        try { return _store.DirectoryExists(EncryptPath(plainPath)); }
         catch (CryptFsException) { return false; }
     }
 
@@ -427,10 +447,9 @@ public sealed class CryptFs : IDisposable
     /// <summary>Opens a file for reading its plaintext.</summary>
     public CryptFileStream OpenRead(string plainPath)
     {
-        string path = CipherPath(plainPath);
-        if (!File.Exists(path)) throw new FileNotFoundException($"{plainPath} does not exist", plainPath);
-        var backing = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return new CryptFileStream(backing, ContentEnc, writable: false);
+        string path = EncryptPath(plainPath);
+        if (!_store.FileExists(path)) throw new FileNotFoundException($"{plainPath} does not exist", plainPath);
+        return new CryptFileStream(_store.OpenFile(path, StoreFileMode.Open, writable: false), ContentEnc, writable: false);
     }
 
     /// <summary>Creates or truncates a file and opens it for writing.</summary>
@@ -438,20 +457,20 @@ public sealed class CryptFs : IDisposable
     {
         ThrowIfReadOnly();
         (string parentCipherDir, string cName, string? fullCName) = ResolveChild(plainPath);
-        if (!Directory.Exists(parentCipherDir)) throw new DirectoryNotFoundException($"parent of {plainPath} does not exist");
+        if (!_store.DirectoryExists(parentCipherDir)) throw new DirectoryNotFoundException($"parent of {plainPath} does not exist");
 
-        string path = Path.Combine(parentCipherDir, cName);
-        bool creating = !File.Exists(path);
-        if (creating && fullCName is not null) LongNames.Write(parentCipherDir, cName, fullCName);
+        string path = StorePath.Combine(parentCipherDir, cName);
+        bool creating = !_store.FileExists(path);
+        if (creating && fullCName is not null) LongNames.Write(_store, parentCipherDir, cName, fullCName);
 
-        FileStream backing;
+        IStoreFile backing;
         try
         {
-            backing = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+            backing = _store.OpenFile(path, StoreFileMode.Create, writable: true);
         }
         catch when (creating && fullCName is not null)
         {
-            LongNames.Delete(parentCipherDir, cName);
+            LongNames.Delete(_store, parentCipherDir, cName);
             throw;
         }
         return new CryptFileStream(backing, ContentEnc, writable: true);
@@ -461,8 +480,7 @@ public sealed class CryptFs : IDisposable
     public CryptFileStream OpenReadWrite(string plainPath)
     {
         ThrowIfReadOnly();
-        string path = CipherPath(plainPath);
-        var backing = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        IStoreFile backing = _store.OpenFile(EncryptPath(plainPath), StoreFileMode.OpenOrCreate, writable: true);
         return new CryptFileStream(backing, ContentEnc, writable: true);
     }
 
@@ -512,20 +530,20 @@ public sealed class CryptFs : IDisposable
     private void CreateSingleDirectory(string plainPath)
     {
         (string parentCipherDir, string cName, string? fullCName) = ResolveChild(plainPath);
-        string path = Path.Combine(parentCipherDir, cName);
-        if (Directory.Exists(path)) return;
+        string path = StorePath.Combine(parentCipherDir, cName);
+        if (_store.DirectoryExists(path)) return;
 
-        if (fullCName is not null) LongNames.Write(parentCipherDir, cName, fullCName);
+        if (fullCName is not null) LongNames.Write(_store, parentCipherDir, cName, fullCName);
         try
         {
-            Directory.CreateDirectory(path);
-            if (!PlaintextNames) DirIv.Write(path, DeterministicNames);
+            _store.CreateDirectory(path);
+            if (!PlaintextNames) DirIv.Write(_store, path, DeterministicNames);
         }
         catch
         {
             // Roll back: a directory without its IV file would be inconsistent.
-            try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); } catch { /* best effort */ }
-            if (fullCName is not null) LongNames.Delete(parentCipherDir, cName);
+            try { _store.DeleteDirectory(path, recursive: true); } catch { /* best effort */ }
+            if (fullCName is not null) LongNames.Delete(_store, parentCipherDir, cName);
             throw;
         }
     }
@@ -535,9 +553,9 @@ public sealed class CryptFs : IDisposable
     {
         ThrowIfReadOnly();
         (string parentCipherDir, string cName, _) = ResolveChild(plainPath);
-        string path = Path.Combine(parentCipherDir, cName);
-        if (File.Exists(path)) File.Delete(path);
-        if (!PlaintextNames && LongNames.IsLongContent(cName)) LongNames.Delete(parentCipherDir, cName);
+        string path = StorePath.Combine(parentCipherDir, cName);
+        _store.DeleteFile(path);
+        if (!PlaintextNames && LongNames.IsLongContent(cName)) LongNames.Delete(_store, parentCipherDir, cName);
         _dirIvCache.Remove(path);
     }
 
@@ -546,8 +564,8 @@ public sealed class CryptFs : IDisposable
     {
         ThrowIfReadOnly();
         (string parentCipherDir, string cName, _) = ResolveChild(plainPath);
-        string path = Path.Combine(parentCipherDir, cName);
-        if (!Directory.Exists(path)) throw new DirectoryNotFoundException($"{plainPath} does not exist");
+        string path = StorePath.Combine(parentCipherDir, cName);
+        if (!_store.DirectoryExists(path)) throw new DirectoryNotFoundException($"{plainPath} does not exist");
 
         if (!recursive)
         {
@@ -556,8 +574,8 @@ public sealed class CryptFs : IDisposable
             if (entries.Count > 0) throw new IOException($"{plainPath} is not empty");
         }
 
-        Directory.Delete(path, recursive: true);
-        if (!PlaintextNames && LongNames.IsLongContent(cName)) LongNames.Delete(parentCipherDir, cName);
+        _store.DeleteDirectory(path, recursive: true);
+        if (!PlaintextNames && LongNames.IsLongContent(cName)) LongNames.Delete(_store, parentCipherDir, cName);
         ForgetDirIvCache(path);
     }
 
@@ -568,27 +586,26 @@ public sealed class CryptFs : IDisposable
         (string fromParent, string fromName, _) = ResolveChild(fromPlainPath);
         (string toParent, string toName, string? toFullName) = ResolveChild(toPlainPath);
 
-        string fromPath = Path.Combine(fromParent, fromName);
-        string toPath = Path.Combine(toParent, toName);
-        bool isDir = Directory.Exists(fromPath);
-        if (!isDir && !File.Exists(fromPath)) throw new FileNotFoundException($"{fromPlainPath} does not exist", fromPlainPath);
+        string fromPath = StorePath.Combine(fromParent, fromName);
+        string toPath = StorePath.Combine(toParent, toName);
+        StoreEntry? from = _store.Stat(fromPath);
+        if (from is null) throw new FileNotFoundException($"{fromPlainPath} does not exist", fromPlainPath);
 
         if (toFullName is not null)
         {
-            LongNames.Delete(toParent, toName);
-            LongNames.Write(toParent, toName, toFullName);
+            LongNames.Delete(_store, toParent, toName);
+            LongNames.Write(_store, toParent, toName, toFullName);
         }
 
-        if (isDir) Directory.Move(fromPath, toPath);
-        else File.Move(fromPath, toPath, overwrite: true);
+        _store.Move(fromPath, toPath, overwrite: !from.IsDirectory);
 
-        if (!PlaintextNames && LongNames.IsLongContent(fromName)) LongNames.Delete(fromParent, fromName);
+        if (!PlaintextNames && LongNames.IsLongContent(fromName)) LongNames.Delete(_store, fromParent, fromName);
         ForgetDirIvCache(fromPath);
     }
 
     private void ForgetDirIvCache(string cipherPathPrefix)
     {
-        var stale = _dirIvCache.Keys.Where(k => k.StartsWith(cipherPathPrefix, StringComparison.OrdinalIgnoreCase)).ToList();
+        var stale = _dirIvCache.Keys.Where(k => StorePath.IsUnder(k, cipherPathPrefix)).ToList();
         foreach (string key in stale) _dirIvCache.Remove(key);
     }
 
@@ -604,11 +621,11 @@ public sealed class CryptFs : IDisposable
     /// </summary>
     public string ReadSymlink(string plainPath)
     {
-        string path = CipherPath(plainPath);
-        var info = new FileInfo(path);
-        if (!info.Exists) throw new FileNotFoundException($"{plainPath} does not exist", plainPath);
+        string path = EncryptPath(plainPath);
+        StoreEntry? info = _store.Stat(path);
+        if (info is null || info.IsDirectory) throw new FileNotFoundException($"{plainPath} does not exist", plainPath);
 
-        string cTarget = info.LinkTarget ?? File.ReadAllText(path, Encoding.UTF8).Trim();
+        string cTarget = info.LinkTarget ?? Encoding.UTF8.GetString(_store.ReadAllBytes(path)).Trim();
         if (PlaintextNames) return cTarget;
         return DecryptSymlinkTarget(cTarget);
     }
@@ -620,14 +637,14 @@ public sealed class CryptFs : IDisposable
         (string parentCipherDir, string cName, string? fullCName) = ResolveChild(plainPath);
         string cTarget = PlaintextNames ? target : EncryptSymlinkTarget(target);
 
-        if (fullCName is not null) LongNames.Write(parentCipherDir, cName, fullCName);
+        if (fullCName is not null) LongNames.Write(_store, parentCipherDir, cName, fullCName);
         try
         {
-            File.CreateSymbolicLink(Path.Combine(parentCipherDir, cName), cTarget);
+            _store.CreateSymlink(StorePath.Combine(parentCipherDir, cName), cTarget);
         }
         catch
         {
-            if (fullCName is not null) LongNames.Delete(parentCipherDir, cName);
+            if (fullCName is not null) LongNames.Delete(_store, parentCipherDir, cName);
             throw;
         }
     }
@@ -719,38 +736,80 @@ public sealed class CryptFs : IDisposable
     /// <returns>The number of files written.</returns>
     public int ImportFrom(string sourceDir, string plainDestPath = "", ProgressCallback? progress = null)
     {
-        ThrowIfReadOnly();
         if (!Directory.Exists(sourceDir)) throw new DirectoryNotFoundException($"{sourceDir} does not exist");
+        return ImportFrom(new LocalFileStore(sourceDir), "", plainDestPath, progress);
+    }
+
+    /// <summary>
+    /// Encrypts a tree held on any store into the vault. The source can be another store
+    /// entirely, which is how a directory is encrypted in place on a remote host.
+    /// </summary>
+    /// <param name="source">The store holding the plaintext.</param>
+    /// <param name="sourcePath">Which subtree of it to import; all of it by default.</param>
+    /// <param name="plainDestPath">Where inside the vault to put it; the root by default.</param>
+    /// <param name="progress">Called once per imported file.</param>
+    /// <returns>The number of files written.</returns>
+    public int ImportFrom(IFileStore source, string sourcePath = "", string plainDestPath = "",
+        ProgressCallback? progress = null)
+    {
+        ThrowIfReadOnly();
+        ArgumentNullException.ThrowIfNull(source);
+        if (!source.DirectoryExists(sourcePath))
+            throw new DirectoryNotFoundException($"{source.Describe(sourcePath)} does not exist");
         if (plainDestPath.Length > 0) CreateDirectory(plainDestPath);
 
         int count = 0;
-        foreach (string entryPath in Directory.EnumerateFileSystemEntries(sourceDir))
+        foreach (StoreEntry entry in source.EnumerateEntries(sourcePath).ToList())
         {
-            string name = Path.GetFileName(entryPath);
-            string childPlain = plainDestPath.Length == 0 ? name : plainDestPath + "/" + name;
-            var info = new FileInfo(entryPath);
+            string childSource = StorePath.Combine(sourcePath, entry.Name);
+            string childPlain = StorePath.Combine(plainDestPath, entry.Name);
 
-            if ((info.Attributes & FileAttributes.ReparsePoint) != 0 && info.LinkTarget is not null)
+            if (entry.IsSymlink && entry.LinkTarget is not null)
             {
-                CreateSymlink(childPlain, info.LinkTarget);
+                CreateSymlink(childPlain, entry.LinkTarget);
                 progress?.Invoke(childPlain, 0);
                 count++;
             }
-            else if ((info.Attributes & FileAttributes.Directory) != 0)
+            else if (entry.IsDirectory)
             {
                 CreateDirectory(childPlain);
-                count += ImportFrom(entryPath, childPlain, progress);
+                count += ImportFrom(source, childSource, childPlain, progress);
             }
             else
             {
-                using var source = new FileStream(entryPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using IStoreFile input = source.OpenFile(childSource, StoreFileMode.Open, writable: false);
                 using CryptFileStream dest = OpenWrite(childPlain);
-                source.CopyTo(dest);
-                progress?.Invoke(childPlain, info.Length);
+                Copy(input, dest);
+                progress?.Invoke(childPlain, entry.Length);
                 count++;
             }
         }
         return count;
+    }
+
+    /// <summary>Streams a store file into the vault a block at a time.</summary>
+    private void Copy(IStoreFile source, CryptFileStream destination)
+    {
+        // A whole number of plaintext blocks per pass, so every write lands on block boundaries
+        // and none of them needs a read-modify-write.
+        int chunk = ContentEnc.PlainBlockSize * 16;
+        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(chunk);
+        try
+        {
+            long offset = 0;
+            while (true)
+            {
+                int got = source.Read(offset, buffer.AsSpan(0, chunk));
+                if (got == 0) break;
+                destination.WriteAt(offset, buffer.AsSpan(0, got));
+                offset += got;
+                if (got < chunk) break;
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private void ThrowIfReadOnly()
@@ -764,5 +823,6 @@ public sealed class CryptFs : IDisposable
         _disposed = true;
         CryptographicOperations.ZeroMemory(_masterKey);
         _core.Dispose();
+        if (_ownsStore) _store.Dispose();
     }
 }

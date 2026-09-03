@@ -1,3 +1,5 @@
+using CryptFsNet.Storage;
+
 namespace CryptFsNet.Names;
 
 /// <summary>What kind of long-name file a directory entry is.</summary>
@@ -44,28 +46,24 @@ public static class LongNames
     public static string RemoveSuffix(string cName) => cName[..^Suffix.Length];
 
     /// <summary>Reads the full encrypted name stored in "hashName.name".</summary>
-    public static string Read(string dirPath, string hashName)
+    public static string Read(IFileStore store, string dirPath, string hashName)
     {
-        string path = Path.Combine(dirPath, hashName + Suffix);
-        var info = new FileInfo(path);
-        if (!info.Exists) throw new CryptFsFormatException($"ReadLongName: {path} does not exist");
-        if (info.Length == 0) throw new CryptFsFormatException($"ReadLongName: {path} is empty");
+        string path = StorePath.Combine(dirPath, hashName + Suffix);
+        StoreEntry? info = store.Stat(path);
+        if (info is null || info.IsDirectory) throw new CryptFsFormatException($"ReadLongName: {store.Describe(path)} does not exist");
+        if (info.Length == 0) throw new CryptFsFormatException($"ReadLongName: {store.Describe(path)} is empty");
         if (info.Length > MaxNameFileSize) throw new CryptFsFormatException($"ReadLongName: size={info.Length} > limit={MaxNameFileSize}");
-        return File.ReadAllText(path, System.Text.Encoding.UTF8);
+        return System.Text.Encoding.UTF8.GetString(store.ReadAllBytes(path));
     }
 
     /// <summary>Writes the encrypted name into "hashName.name".</summary>
-    public static void Write(string dirPath, string hashName, string encryptedName)
+    public static void Write(IFileStore store, string dirPath, string hashName, string encryptedName)
     {
-        string path = Path.Combine(dirPath, hashName + Suffix);
-        using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        fs.Write(System.Text.Encoding.UTF8.GetBytes(encryptedName));
+        string path = StorePath.Combine(dirPath, hashName + Suffix);
+        store.WriteAllBytes(path, System.Text.Encoding.UTF8.GetBytes(encryptedName), exclusive: true);
     }
 
     /// <summary>Deletes "hashName.name" if it exists.</summary>
-    public static void Delete(string dirPath, string hashName)
-    {
-        string path = Path.Combine(dirPath, hashName + Suffix);
-        if (File.Exists(path)) File.Delete(path);
-    }
+    public static void Delete(IFileStore store, string dirPath, string hashName) =>
+        store.DeleteFile(StorePath.Combine(dirPath, hashName + Suffix));
 }

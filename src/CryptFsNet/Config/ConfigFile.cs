@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
+using CryptFsNet.Storage;
+
 namespace CryptFsNet.Config;
 
 /// <summary>
@@ -72,6 +74,13 @@ public sealed class ConfigFile
     [JsonIgnore]
     public string? FileName { get; set; }
 
+    /// <summary>
+    /// The store <see cref="FileName"/> is a path in, when the config did not come from an
+    /// ordinary local file. Null means the local file system.
+    /// </summary>
+    [JsonIgnore]
+    public IFileStore? Store { get; set; }
+
     // ---- feature flag helpers ---------------------------------------------
 
     /// <summary>True if the given feature flag is enabled.</summary>
@@ -96,13 +105,19 @@ public sealed class ConfigFile
 
     // ---- load / save -------------------------------------------------------
 
-    /// <summary>Loads and validates a config file.</summary>
-    public static ConfigFile Load(string fileName)
+    /// <summary>Loads and validates a config file from the local file system.</summary>
+    public static ConfigFile Load(string fileName) => Load(null, fileName);
+
+    /// <summary>
+    /// Loads and validates a config file from <paramref name="store"/>, or from the local file
+    /// system when it is null.
+    /// </summary>
+    public static ConfigFile Load(IFileStore? store, string fileName)
     {
         byte[] json;
         try
         {
-            json = File.ReadAllBytes(fileName);
+            json = store is null ? File.ReadAllBytes(fileName) : store.ReadAllBytes(fileName);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -122,6 +137,7 @@ public sealed class ConfigFile
         if (cf is null) throw new CryptFsConfigException($"failed to parse {fileName}");
 
         cf.FileName = fileName;
+        cf.Store = store;
         cf.Validate();
         return cf;
     }
@@ -152,11 +168,20 @@ public sealed class ConfigFile
         FileName = fileName;
 
         string tmp = fileName + ".tmp";
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(ToJson());
+
         // gocryptfs creates the file with 0400: it should be kept secret and never rewritten
         // in place. On Windows there is no direct equivalent, so we only ensure exclusivity.
+        if (Store is { } store)
+        {
+            store.DeleteFile(tmp);
+            store.WriteAllBytes(tmp, bytes, exclusive: true);
+            store.Move(tmp, fileName, overwrite: true);
+            return;
+        }
+
         using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
-            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(ToJson());
             fs.Write(bytes);
             fs.Flush(flushToDisk: true);
         }
@@ -235,6 +260,9 @@ public sealed class ConfigFile
     public sealed class CreateArgs
     {
         public required string FileName { get; init; }
+
+        /// <summary>Where to write it; null means the local file system.</summary>
+        public IFileStore? Store { get; init; }
         public required byte[] Password { get; init; }
         public bool PlaintextNames { get; init; }
         public bool DeterministicNames { get; init; }
@@ -256,6 +284,7 @@ public sealed class ConfigFile
         var cf = new ConfigFile
         {
             FileName = args.FileName,
+            Store = args.Store,
             Creator = args.Creator,
             Version = FileHeader.CurrentVersion,
         };
