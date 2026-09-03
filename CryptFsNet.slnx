@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/CryptFsNet.Cli/CryptFsNet.Cli.csproj" />
+    <Project Path="src/CryptFsNet/CryptFsNet.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/CryptFsNet.Tests/CryptFsNet.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>cryptfs</AssemblyName>
+    <RootNamespace>CryptFsNet.Cli</RootNamespace>
+    <ToolCommandName>cryptfs</ToolCommandName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\CryptFsNet\CryptFsNet.csproj" />
+  </ItemGroup>
+
+</Project>

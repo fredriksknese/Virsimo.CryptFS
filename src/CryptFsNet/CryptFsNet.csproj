@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>CryptFsNet</AssemblyName>
+    <RootNamespace>CryptFsNet</RootNamespace>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <PropertyGroup Label="Package">
+    <PackageId>Virsimo.CryptFS</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Fredrik Karlsson</Authors>
+    <Company>Virsimo</Company>
+    <Product>Virsimo.CryptFS</Product>
+    <Description>A C# port of gocryptfs: on-disk-format-compatible reader/writer for gocryptfs encrypted directories.</Description>
+    <PackageTags>gocryptfs;encryption;filesystem;aes-gcm;aes-siv;chacha20;cryptography</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseFile>LICENSE.txt</PackageLicenseFile>
+    <Copyright>Copyright (c) 2026 Fredrik Karlsson.</Copyright>
+    <PackageProjectUrl>https://github.com/fredriksknese/Virsimo.CryptFS</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/fredriksknese/Virsimo.CryptFS</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+
+  <PropertyGroup Label="Symbols and source link">
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="CryptFsNet.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\LICENSE.txt" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>
