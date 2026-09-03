@@ -18,7 +18,7 @@
     <PackageTags>gocryptfs;encryption;filesystem;aes-gcm;aes-siv;chacha20;cryptography</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseFile>LICENSE.txt</PackageLicenseFile>
-    <Copyright>Copyright (c) 2026 Fredrik Karlsson.</Copyright>
+    <Copyright>Copyright (c) 2026 Fredrik Karlsson. All rights reserved.</Copyright>
     <PackageProjectUrl>https://github.com/fredriksknese/Virsimo.CryptFS</PackageProjectUrl>
     <RepositoryUrl>https://github.com/fredriksknese/Virsimo.CryptFS</RepositoryUrl>
     <RepositoryType>git</RepositoryType>

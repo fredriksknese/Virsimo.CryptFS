@@ -175,4 +175,6 @@ its correctness is pinned by the test vectors.
 
 ## License
 
-gocryptfs is MIT licensed; see `gocryptfs/LICENSE`. This port follows the same terms.
+gocryptfs itself is MIT licensed; see `gocryptfs/LICENSE`. This port, however, is proprietary — see
+[`LICENSE.txt`](LICENSE.txt). No permission is granted to use, copy, modify, or distribute this
+software without the copyright holder's prior written permission.
